@@ -221,6 +221,12 @@ test('dashboard pauses a whole torrent, preserves data and pause state, and resu
     assert.ok(service.listDownloads().every(job => !job.paused));
     assert.equal(service.listDownloads()[0].status, 'downloading');
     assert.ok(JSON.parse(await readFile(join(config.stateDir, 'downloads.json'), 'utf8')).every(job => !job.paused));
+    assert.equal((await action('evict', { method: 'GET' })).status, 405);
+    assert.equal((await action('evict')).status, 303);
+    assert.equal(client.torrents.length, 0);
+    assert.deepEqual(service.listDownloads(), []);
+    await assert.rejects(readFile(join(config.cacheDir, hash, 'cached.mp4')), { code: 'ENOENT' });
+    assert.deepEqual(JSON.parse(await readFile(join(config.stateDir, 'downloads.json'), 'utf8')), []);
   } finally { await cleanup(service, directory); }
 });
 
@@ -237,6 +243,8 @@ test('pause rejects active torrent playback without interrupting it', async () =
   try {
     const playing = await fetch(service.playURL({ infoHash: hash, fileIdx: 0 }), { signal: abort.signal });
     assert.equal(playing.status, 200);
+    const evict = await fetch(`${config.baseUrl}/${config.token}/torrents/${hash}/evict`, { method: 'POST' });
+    assert.equal(evict.status, 409);
     const pause = await fetch(`${config.baseUrl}/${config.token}/torrents/${hash}/pause`, { method: 'POST' });
     assert.equal(pause.status, 409);
     assert.match(await pause.text(), /Stop playback before pausing/);

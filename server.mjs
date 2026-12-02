@@ -149,6 +149,7 @@ export async function createService(config, options = {}) {
   const isPaused = hash => [...jobs.values()].some(job => job.infoHash === hash && job.paused);
   const getEntry = async (descriptor, reserve = false) => {
     const hash = descriptor.infoHash.toLowerCase();
+    if (evictions.has(hash)) throw fault(409, 'evictBusy');
     if (isPaused(hash)) throw fault(409, 'torrentPaused');
     if (entries.has(hash)) {
       const existing = entries.get(hash);
@@ -266,6 +267,7 @@ export async function createService(config, options = {}) {
   const selectFile = async (descriptor, download, isPrefetch = false, generation, promote = false, reserve = false) => {
     const entry = await getEntry(descriptor, reserve);
     const operation = selection.then(async () => {
+      if (entries.get(entry.infoHash) !== entry) throw fault(409, 'torrentStopped');
       if (isPaused(entry.infoHash)) throw fault(409, 'torrentPaused');
       if (isPrefetch && (generation !== playbackGeneration || closing)) throw new Error('stalePrefetch');
       entry.lastAccess = Date.now();
@@ -529,7 +531,7 @@ export async function createService(config, options = {}) {
       const requestURL = new URL(req.url, config.baseUrl);
       const path = requestURL.pathname.split('/').filter(Boolean);
       if (path[0] !== config.token) throw fault(404, 'notFound');
-      if (path[1] === 'torrents' && path.length === 4 && ['pause', 'resume'].includes(path[3])) {
+      if (path[1] === 'torrents' && path.length === 4 && ['pause', 'resume', 'evict'].includes(path[3])) {
         if (req.method !== 'POST') throw fault(405, 'invalidMethod');
         // Forms are same-origin; only the read-only addon API permits CORS.
         if (req.headers.origin && req.headers.origin !== new URL(config.baseUrl).origin) throw fault(403, 'invalidSource');
@@ -540,6 +542,26 @@ export async function createService(config, options = {}) {
           const related = [...jobs.values()].filter(job => job.infoHash === hash);
           if (!related.length) throw fault(404, 'notFound');
           const entry = entries.get(hash);
+          if (path[3] === 'evict') {
+            if (maintenanceRunning || evictions.has(hash) || entry && entry.phase !== 'ready' || entry?.readers || entry?.pendingRequests || directViews.get(hash)?.readers) throw fault(409, 'evictBusy');
+            const { promise, resolve: finish } = Promise.withResolvers();
+            evictions.set(hash, promise);
+            try {
+              if (entry?.torrent && !entry.torrent.destroyed) {
+                await new Promise((done, reject) => client.remove(entry.torrent, { destroyStore: false }, error => error ? reject(error) : done()));
+              }
+              entries.delete(hash);
+              await rm(join(cacheDir, hash), { recursive: true, force: true });
+              await rm(join(stateDir, 'torrents', `${hash}.torrent`), { force: true });
+              for (const job of related) jobs.delete(`${hash}:${job.fileIdx}`);
+              await persist();
+            } finally {
+              evictions.delete(hash);
+              finish();
+              updateSleep();
+            }
+            return;
+          }
           const snapshots = new Map(related.map(job => {
             const file = entry?.torrent?.files[job.fileIdx];
             return [job.fileIdx, { done: file?.done, downloaded: file?.downloaded }];
@@ -566,7 +588,7 @@ export async function createService(config, options = {}) {
         selection = operation.catch(() => {});
         try {
           const related = await operation;
-          if (!pause) {
+          if (path[3] === 'resume') {
             for (const job of related) {
               if (job.status !== 'complete') await selectFile(job, true, !!job.prefetch, playbackGeneration);
             }
@@ -674,6 +696,7 @@ export async function createService(config, options = {}) {
     try {
       let changed = false;
       for (const [hash, entry] of entries) {
+        if (evictions.has(hash)) continue;
         if (entry.phase !== 'ready' || !entry.torrent?.ready || entry.torrent.destroyed) continue;
         for (const index of entry.selected) {
           const file = entry.torrent.files[index];
@@ -695,6 +718,7 @@ export async function createService(config, options = {}) {
         try { await evict(0); }
         catch {
           for (const [hash, entry] of entries) {
+            if (evictions.has(hash)) continue;
             if (!entry.torrent || entry.torrent.destroyed) continue;
             for (const job of jobs.values()) if (job.infoHash === hash && job.status !== 'complete') { job.status = 'error'; job.error = 'noDisk'; }
             await new Promise(done => client.remove(entry.torrent, { destroyStore: false }, () => done()));
